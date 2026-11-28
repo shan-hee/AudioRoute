@@ -1,0 +1,35 @@
+<Window
+    x:Class="AudioRoute.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:AudioRoute"
+    Title="AudioRoute">
+    <Window.SystemBackdrop>
+        <DesktopAcrylicBackdrop />
+    </Window.SystemBackdrop>
+    <Grid x:Name="WindowRoot"
+          Background="Transparent"
+          RequestedTheme="Dark"
+          KeyDown="WindowRoot_KeyDown">
+        <Grid.Resources>
+            <SolidColorBrush x:Key="PanelBackgroundBrush" Color="#FF2B2B2B" />
+        </Grid.Resources>
+
+        <Border x:Name="PanelSurface"
+                Padding="0"
+                HorizontalAlignment="Stretch"
+                VerticalAlignment="Stretch"
+                Background="{StaticResource PanelBackgroundBrush}"
+                BorderThickness="0"
+                CornerRadius="12">
+            <ScrollViewer Margin="8,8,0,8"
+                          VerticalScrollBarVisibility="Visible"
+                          HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Padding="0,4,8,4">
+                    <local:MasterVolumeControl x:Name="MasterVolumeControl" />
+                    <StackPanel x:Name="SessionHost" Spacing="2" />
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
+    </Grid>
+</Window>

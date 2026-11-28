@@ -1,6 +1,7 @@
 bin/
 obj/
 artifacts/
+*.user
 
 cloudmusic-route-backup.txt
 policyconfig-*.reg
