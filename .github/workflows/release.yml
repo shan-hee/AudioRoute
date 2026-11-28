@@ -84,7 +84,7 @@ jobs:
 
       - name: Run tests
         shell: pwsh
-        run: dotnet test AudioRoute.Tests/AudioRoute.Tests.csproj -c Release
+        run: dotnet test AudioRoute.Tests/AudioRoute.Tests.csproj -c Release --blame-hang-timeout 30s
 
       - name: Build release payload
         shell: pwsh

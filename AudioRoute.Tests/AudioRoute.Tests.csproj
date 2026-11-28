@@ -16,8 +16,20 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
   </ItemGroup>
 
+  <!-- Compile pure non-WinUI source files directly so tests do not load Microsoft.WindowsAppSDK
+       AutoInitialize (which pops a blocking UI dialog on headless CI runners without Windows App Runtime). -->
   <ItemGroup>
-    <ProjectReference Include="..\AudioRoute.csproj" />
+    <Compile Include="..\Infrastructure\ExpiringCache.cs" Link="Source\Infrastructure\ExpiringCache.cs" />
+    <Compile Include="..\Infrastructure\RuntimeLog.cs" Link="Source\Infrastructure\RuntimeLog.cs" />
+    <Compile Include="..\Infrastructure\StaThreadDispatcher.cs" Link="Source\Infrastructure\StaThreadDispatcher.cs" />
+    <Compile Include="..\Infrastructure\StartupManager.cs" Link="Source\Infrastructure\StartupManager.cs" />
+    <Compile Include="..\Audio\AudioPolicy.cs" Link="Source\Audio\AudioPolicy.cs" />
+    <Compile Include="..\Audio\DeviceHelper.cs" Link="Source\Audio\DeviceHelper.cs" />
+    <Compile Include="..\Audio\MasterVolumeService.cs" Link="Source\Audio\MasterVolumeService.cs" />
+    <Compile Include="..\Audio\MixerModels.cs" Link="Source\Audio\MixerModels.cs" />
+    <Compile Include="..\Audio\MixerSnapshotService.cs" Link="Source\Audio\MixerSnapshotService.cs" />
+    <Compile Include="..\UI\MainWindow.Types.cs" Link="Source\UI\MainWindow.Types.cs" />
+    <Compile Include="..\UI\PanelLayoutCalculator.cs" Link="Source\UI\PanelLayoutCalculator.cs" />
   </ItemGroup>
 
 </Project>

@@ -38,7 +38,7 @@ public static class AudioPolicyManager
     private const uint CoinitApartmentThreaded = 0x2;
 
     private static readonly TimeSpan DefaultDeviceCacheDuration = TimeSpan.FromSeconds(3);
-    private static readonly StaThreadDispatcher PolicyThread = new("AudioRoute.AudioPolicy");
+    private static readonly Lazy<StaThreadDispatcher> PolicyThread = new(() => new StaThreadDispatcher("AudioRoute.AudioPolicy"));
     private static readonly ExpiringCache<PolicyCacheKey, string?> DefaultDeviceCache = new(DefaultDeviceCacheDuration, 256);
 
     private static bool s_comInitialized;
@@ -75,7 +75,7 @@ public static class AudioPolicyManager
         if (DefaultDeviceCache.TryGetValue(cacheKey, out var cachedDeviceId))
             return cachedDeviceId;
 
-        return PolicyThread.Invoke(() => GetAppDefaultDeviceCore(cacheKey));
+        return PolicyThread.Value.Invoke(() => GetAppDefaultDeviceCore(cacheKey));
     }
 
     public static IReadOnlyDictionary<uint, string?> GetAppDefaultDevices(
@@ -113,7 +113,7 @@ public static class AudioPolicyManager
         if (misses is null || misses.Count == 0)
             return results;
 
-        var resolved = PolicyThread.Invoke(() =>
+        var resolved = PolicyThread.Value.Invoke(() =>
         {
             var batch = new Dictionary<uint, string?>(misses.Count);
             foreach (var key in misses)
@@ -138,7 +138,7 @@ public static class AudioPolicyManager
         if (string.IsNullOrWhiteSpace(deviceId))
             throw new ArgumentException("Device ID cannot be empty.", nameof(deviceId));
 
-        await PolicyThread.InvokeAsync(() =>
+        await PolicyThread.Value.InvokeAsync(() =>
         {
             EnsureRoutingSupported();
             SetAppDefaultDeviceCore(processId, deviceId, flow, role);
@@ -153,7 +153,7 @@ public static class AudioPolicyManager
         ERole role = ERole.eMultimedia)
     {
         EnsureFlowSupported(flow);
-        await PolicyThread.InvokeAsync(() =>
+        await PolicyThread.Value.InvokeAsync(() =>
         {
             EnsureRoutingSupported();
             ClearAppDefaultDeviceCore(processId, flow, role);
@@ -168,7 +168,7 @@ public static class AudioPolicyManager
         {
             AudioRoutingSupportState.Supported => AudioRoutingSupport.Supported,
             AudioRoutingSupportState.Unsupported => new AudioRoutingSupport(false, s_supportFailureReason ?? DefaultUnsupportedReason),
-            _ => PolicyThread.Invoke(GetRoutingSupportCore)
+            _ => PolicyThread.Value.Invoke(GetRoutingSupportCore)
         };
     }
 
@@ -176,12 +176,14 @@ public static class AudioPolicyManager
     {
         try
         {
-            PolicyThread.Invoke(CleanupCore);
+            if (PolicyThread.IsValueCreated)
+                PolicyThread.Value.Invoke(CleanupCore);
         }
         finally
         {
             DefaultDeviceCache.Clear();
-            PolicyThread.Dispose();
+            if (PolicyThread.IsValueCreated)
+                PolicyThread.Value.Dispose();
         }
     }
 

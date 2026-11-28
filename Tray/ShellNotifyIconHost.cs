@@ -473,5 +473,3 @@ internal sealed class TrayIconScrolledEventArgs : EventArgs
 
     public int WheelDelta { get; }
 }
-
-internal readonly record struct ShellNotifyIconRect(int Left, int Top, int Right, int Bottom);

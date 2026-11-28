@@ -11,7 +11,7 @@ public sealed class PanelControllerTests
     public void DetectTrayDockEdge_BottomTaskbar_ReturnsBottom()
     {
         var trayRect = new ShellNotifyIconRect(2300, 1392, 2332, 1440);
-        Assert.Equal(TrayDockEdge.Bottom, PanelController.DetectTrayDockEdge(WorkArea, trayRect));
+        Assert.Equal(TrayDockEdge.Bottom, PanelLayoutCalculator.DetectTrayDockEdge(WorkArea, trayRect));
     }
 
     [Fact]
@@ -19,7 +19,7 @@ public sealed class PanelControllerTests
     {
         var topWorkArea = new RectInt32(0, 48, 2560, 1392);
         var trayRect = new ShellNotifyIconRect(2300, 0, 2332, 48);
-        Assert.Equal(TrayDockEdge.Top, PanelController.DetectTrayDockEdge(topWorkArea, trayRect));
+        Assert.Equal(TrayDockEdge.Top, PanelLayoutCalculator.DetectTrayDockEdge(topWorkArea, trayRect));
     }
 
     [Fact]
@@ -27,14 +27,14 @@ public sealed class PanelControllerTests
     {
         var leftWorkArea = new RectInt32(64, 0, 2496, 1440);
         var trayRect = new ShellNotifyIconRect(0, 1300, 64, 1332);
-        Assert.Equal(TrayDockEdge.Left, PanelController.DetectTrayDockEdge(leftWorkArea, trayRect));
+        Assert.Equal(TrayDockEdge.Left, PanelLayoutCalculator.DetectTrayDockEdge(leftWorkArea, trayRect));
     }
 
     [Fact]
     public void CalculatePanelPosition_BottomRight_RespectsMargin()
     {
         var trayRect = new ShellNotifyIconRect(2300, 1392, 2332, 1440);
-        var position = PanelController.CalculatePanelPosition(WorkArea, trayRect, panelWidth: 400, panelHeight: 460, margin: 18);
+        var position = PanelLayoutCalculator.CalculatePanelPosition(WorkArea, trayRect, panelWidth: 400, panelHeight: 460, margin: 18);
 
         Assert.Equal(2560 - 400 - 18, position.X);
         Assert.Equal(1392 - 460 - 18, position.Y);
