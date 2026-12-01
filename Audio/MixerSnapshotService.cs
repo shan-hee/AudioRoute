@@ -101,10 +101,53 @@ internal static partial class MixerSnapshotService
             .ToList();
     }
 
+    public static IReadOnlyList<MixerSessionInfo> PreserveKnownDeviceStates(
+        IReadOnlyList<MixerSessionInfo> currentSessions,
+        IReadOnlyList<MixerSessionInfo> previousSessions,
+        IReadOnlyList<AudioDevice> devices,
+        EDataFlow flow)
+    {
+        if (currentSessions.Count == 0 || previousSessions.Count == 0)
+            return currentSessions;
+
+        var previousMap = previousSessions.ToDictionary(
+            session => session.SessionKey,
+            StringComparer.OrdinalIgnoreCase);
+        var defaultDeviceId = devices.FirstOrDefault(device => device.Flow == flow && device.IsDefault)?.Id;
+        var mergedSessions = new List<MixerSessionInfo>(currentSessions.Count);
+
+        foreach (var session in currentSessions)
+        {
+            if (!previousMap.TryGetValue(session.SessionKey, out var previousSession))
+            {
+                mergedSessions.Add(session);
+                continue;
+            }
+
+            var statesByDevice = previousSession.DeviceStates.ToDictionary(
+                state => state.DeviceId,
+                StringComparer.OrdinalIgnoreCase);
+            foreach (var state in session.DeviceStates)
+                statesByDevice[state.DeviceId] = state;
+
+            var merged = session with
+            {
+                DeviceStates = statesByDevice.Values
+                    .OrderBy(state => state.DeviceName, StringComparer.CurrentCultureIgnoreCase)
+                    .ToList()
+            };
+            var preferredDeviceId = merged.BoundDeviceId ?? defaultDeviceId ?? merged.VolumeDeviceId;
+            mergedSessions.Add(merged.SelectVolumeDevice(preferredDeviceId));
+        }
+
+        return mergedSessions;
+    }
+
     public static PanelSnapshot UpdateSessionAudioState(
         PanelSnapshot snapshot,
         string sessionKey,
         EDataFlow flow,
+        string? deviceId,
         float? volume,
         bool? isMuted,
         out bool changed)
@@ -130,15 +173,42 @@ internal static partial class MixerSnapshotService
                 continue;
             }
 
-            var nextVolume = volume ?? session.Volume;
-            var nextMuted = isMuted ?? session.IsMuted;
-            if (Math.Abs(nextVolume - session.Volume) < 0.001f && nextMuted == session.IsMuted)
+            var effectiveDeviceId = !string.IsNullOrWhiteSpace(deviceId)
+                ? deviceId
+                : session.VolumeDeviceId;
+
+            MixerSessionInfo updatedSession;
+            if (!string.IsNullOrWhiteSpace(effectiveDeviceId))
             {
-                updatedSessions.Add(appSession);
-                continue;
+                var existingState = session.DeviceStates.FirstOrDefault(state =>
+                    string.Equals(state.DeviceId, effectiveDeviceId, StringComparison.OrdinalIgnoreCase));
+                var nextVolume = volume ?? existingState?.Volume ?? session.Volume;
+                var nextMuted = isMuted ?? existingState?.IsMuted ?? session.IsMuted;
+                var deviceName = snapshot.Devices.FirstOrDefault(device =>
+                    string.Equals(device.Id, effectiveDeviceId, StringComparison.OrdinalIgnoreCase))?.Name
+                    ?? existingState?.DeviceName
+                    ?? effectiveDeviceId;
+
+                updatedSession = session.WithDeviceVolume(effectiveDeviceId, deviceName, nextVolume, nextMuted);
+                if (updatedSession == session)
+                {
+                    updatedSessions.Add(appSession);
+                    continue;
+                }
+            }
+            else
+            {
+                var nextVolume = volume ?? session.Volume;
+                var nextMuted = isMuted ?? session.IsMuted;
+                if (Math.Abs(nextVolume - session.Volume) < 0.001f && nextMuted == session.IsMuted)
+                {
+                    updatedSessions.Add(appSession);
+                    continue;
+                }
+
+                updatedSession = session with { Volume = nextVolume, IsMuted = nextMuted };
             }
 
-            var updatedSession = session with { Volume = nextVolume, IsMuted = nextMuted };
             var outputSession = flow == EDataFlow.eRender ? updatedSession : appSession.OutputSession;
             var inputSession = flow == EDataFlow.eCapture ? updatedSession : appSession.InputSession;
 
@@ -168,6 +238,8 @@ internal static partial class MixerSnapshotService
     {
         changed = false;
         var updatedSessions = new List<MixerAppSessionInfo>(snapshot.Sessions.Count);
+        var defaultDeviceId = snapshot.Devices.FirstOrDefault(device =>
+            device.Flow == flow && device.IsDefault)?.Id;
 
         foreach (var appSession in snapshot.Sessions)
         {
@@ -185,7 +257,11 @@ internal static partial class MixerSnapshotService
                 continue;
             }
 
+            var selectedDeviceId = boundDeviceId ?? defaultDeviceId;
             var updatedRoute = routeSession with { BoundDeviceId = boundDeviceId, BoundDeviceSummary = boundDeviceSummary };
+            if (activeSession is not null)
+                updatedRoute = updatedRoute.SelectVolumeDevice(selectedDeviceId);
+
             var outputSession = appSession.OutputSession;
             var inputSession = appSession.InputSession;
             var presetOutputRoute = appSession.PresetOutputRoute;

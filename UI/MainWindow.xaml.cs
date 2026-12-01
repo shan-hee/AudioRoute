@@ -27,6 +27,14 @@ public sealed partial class MainWindow : Window
     private static readonly TimeSpan InitialSnapshotWarmupWait = TimeSpan.FromMilliseconds(160);
     private static readonly TimeSpan MasterVolumeHealthCheckInterval = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan MasterVolumeHealthQuietWindow = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan[] RoutedSessionStateRestoreRetryDelays =
+    [
+        TimeSpan.Zero,
+        TimeSpan.FromMilliseconds(120),
+        TimeSpan.FromMilliseconds(300),
+        TimeSpan.FromMilliseconds(600),
+        TimeSpan.FromMilliseconds(1200)
+    ];
     private const uint TrayIconId = 1;
     private const uint TrayCallbackMessage = NativeMethods.WmApp + 1;
 
@@ -43,6 +51,8 @@ public sealed partial class MainWindow : Window
     private readonly object masterVolumeUpdateSync = new();
     private readonly object sessionVolumeUpdateSync = new();
     private readonly Dictionary<string, ObservedSessionVolumeChangedEventArgs> pendingObservedSessionVolumeChanges = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, PendingRoutedSessionStateRestore> pendingRoutedSessionStateRestores = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> routedSessionStateRestoresInFlight = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<string> pendingErrorMessages = new();
 
     private AppWindow? appWindow;
@@ -106,7 +116,7 @@ public sealed partial class MainWindow : Window
             audioChangeMonitor,
             refreshDispatcher,
             () => isExitRequested,
-            OnSessionVolumeCommitsSucceeded,
+            OnSessionVolumeCommitsCompleted,
             OnSessionVolumeCommitsFailed);
 
         MasterVolumeControl.VolumeChangeRequested += (volume, isMuted) => volumeCommitQueue.EnqueueMasterChange(volume, isMuted);
@@ -281,7 +291,7 @@ public sealed partial class MainWindow : Window
 
         lock (sessionVolumeUpdateSync)
         {
-            pendingObservedSessionVolumeChanges[$"{(int)e.Flow}:{e.SessionKey}"] = e;
+            pendingObservedSessionVolumeChanges[CreateSessionFlowDeviceKey(e.SessionKey, e.Flow, e.DeviceId)] = e;
             if (isSessionVolumeUpdateQueued)
                 return;
 
@@ -342,6 +352,8 @@ public sealed partial class MainWindow : Window
             return;
 
         isSnapshotStale = true;
+        RetryPendingRoutedSessionStateRestores(e.Flow);
+
         if (!panelController.IsPanelVisible)
             return;
 
@@ -371,10 +383,10 @@ public sealed partial class MainWindow : Window
             if (isExitRequested)
                 return;
 
-            UpdateCachedSessionAudioState(change.SessionKey, change.Flow, change.Volume, change.IsMuted);
+            UpdateCachedSessionAudioState(change.SessionKey, change.Flow, change.DeviceId, change.Volume, change.IsMuted);
 
             if (panelController.IsPanelVisible && sessionCards.TryGetValue(change.SessionKey, out var card))
-                card.ApplyObservedVolume(change.Flow, change.Volume, change.IsMuted);
+                card.ApplyObservedVolume(change.Flow, change.DeviceId, change.Volume, change.IsMuted);
         }
     }
 
@@ -656,6 +668,14 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            var selectedDeviceId = e.DeviceId ?? lastSnapshot?.Devices.FirstOrDefault(device =>
+                device.Flow == e.Session.Flow && device.IsDefault)?.Id;
+            var cachedSession = lastSnapshot?.Sessions.FirstOrDefault(session =>
+                string.Equals(session.SessionKey, e.Session.SessionKey, StringComparison.OrdinalIgnoreCase))
+                ?.GetSession(e.Session.Flow) ?? e.Session;
+            var rememberedDeviceState = cachedSession.DeviceStates.FirstOrDefault(state =>
+                string.Equals(state.DeviceId, selectedDeviceId, StringComparison.OrdinalIgnoreCase));
+
             if (string.IsNullOrWhiteSpace(e.DeviceId))
                 await AudioPolicyManager.ClearAppDefaultDeviceAsync((uint)e.Session.ProcessId, e.Session.Flow);
             else
@@ -671,6 +691,16 @@ public sealed partial class MainWindow : Window
                     scope: MixerSnapshotService.GetRefreshScope(e.Session.Flow),
                     debounceInterval: RouteChangeRefreshDebounceInterval);
             }
+
+            if (!string.IsNullOrWhiteSpace(selectedDeviceId) && rememberedDeviceState is not null)
+            {
+                QueueRoutedSessionStateRestore(new PendingRoutedSessionStateRestore(
+                    e.Session.SessionKey,
+                    e.Session.Flow,
+                    selectedDeviceId,
+                    rememberedDeviceState.Volume,
+                    rememberedDeviceState.IsMuted));
+            }
         }
         catch (Exception ex)
         {
@@ -682,15 +712,179 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void QueueRoutedSessionStateRestore(PendingRoutedSessionStateRestore restore)
+    {
+        var restoreKey = CreateSessionFlowDeviceKey(restore.SessionKey, restore.Flow, restore.DeviceId);
+        pendingRoutedSessionStateRestores[restoreKey] = restore;
+        if (!routedSessionStateRestoresInFlight.Add(restoreKey))
+            return;
+
+        _ = RestoreRoutedSessionStateAsync(restoreKey);
+    }
+
+    private void RetryPendingRoutedSessionStateRestores(EDataFlow flow)
+    {
+        foreach (var restore in pendingRoutedSessionStateRestores.Values.Where(restore => restore.Flow == flow).ToList())
+            QueueRoutedSessionStateRestore(restore);
+    }
+
+    private async Task RestoreRoutedSessionStateAsync(string restoreKey)
+    {
+        PendingRoutedSessionStateRestore? lastAttemptedRestore = null;
+        try
+        {
+            if (!pendingRoutedSessionStateRestores.TryGetValue(restoreKey, out var restore))
+                return;
+
+            foreach (var delay in RoutedSessionStateRestoreRetryDelays)
+            {
+                if (isExitRequested || !pendingRoutedSessionStateRestores.TryGetValue(restoreKey, out restore))
+                    return;
+
+                if (delay > TimeSpan.Zero)
+                    await Task.Delay(delay);
+
+                if (isExitRequested || !pendingRoutedSessionStateRestores.TryGetValue(restoreKey, out restore))
+                    return;
+
+                lastAttemptedRestore = restore;
+
+                bool restored;
+                try
+                {
+                    restored = await refreshDispatcher.InvokeAsync(() =>
+                    {
+                        try
+                        {
+                            if (audioChangeMonitor.TrySetSessionAudioState(
+                                    restore.SessionKey,
+                                    restore.Flow,
+                                    restore.DeviceId,
+                                    restore.Volume,
+                                    restore.IsMuted))
+                            {
+                                return true;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            RuntimeLog.WriteException(
+                                $"路由切换后快速恢复会话状态失败: session={restore.SessionKey}, " +
+                                $"flow={restore.Flow}, device={restore.DeviceId}",
+                                ex);
+                        }
+
+                        return AudioSessionService.SetSessionAudioState(
+                            restore.SessionKey,
+                            restore.Flow,
+                            restore.DeviceId,
+                            restore.Volume,
+                            restore.IsMuted);
+                    });
+                }
+                catch (Exception ex)
+                {
+                    RuntimeLog.WriteException(
+                        $"路由切换后恢复会话状态失败: session={restore.SessionKey}, " +
+                        $"flow={restore.Flow}, device={restore.DeviceId}",
+                        ex);
+                    return;
+                }
+
+                if (restored)
+                {
+                    if (pendingRoutedSessionStateRestores.TryGetValue(restoreKey, out var currentRestore) &&
+                        currentRestore != restore)
+                    {
+                        continue;
+                    }
+
+                    pendingRoutedSessionStateRestores.Remove(restoreKey);
+                    RuntimeLog.Write(
+                        $"路由切换后已恢复设备会话状态: session={restore.SessionKey}, " +
+                        $"flow={restore.Flow}, device={restore.DeviceId}, volume={restore.Volume:F3}, mute={restore.IsMuted}");
+                    return;
+                }
+            }
+
+            RuntimeLog.Write(
+                $"路由切换后本轮未发现目标设备会话，继续保留设备状态记忆: " +
+                $"session={restore.SessionKey}, flow={restore.Flow}, " +
+                $"device={restore.DeviceId}, volume={restore.Volume:F3}, mute={restore.IsMuted}");
+        }
+        finally
+        {
+            routedSessionStateRestoresInFlight.Remove(restoreKey);
+
+            if (!isExitRequested &&
+                lastAttemptedRestore is not null &&
+                pendingRoutedSessionStateRestores.TryGetValue(restoreKey, out var currentRestore) &&
+                currentRestore != lastAttemptedRestore)
+            {
+                QueueRoutedSessionStateRestore(currentRestore);
+            }
+        }
+    }
+
     private void OnVolumeChanged(object? sender, MixerVolumeChangedEventArgs e)
     {
+        if (!string.IsNullOrWhiteSpace(e.Session.VolumeDeviceId))
+        {
+            var restoreKey = CreateSessionFlowDeviceKey(
+                e.Session.SessionKey,
+                e.Session.Flow,
+                e.Session.VolumeDeviceId);
+            if (pendingRoutedSessionStateRestores.ContainsKey(restoreKey))
+            {
+                pendingRoutedSessionStateRestores[restoreKey] = new PendingRoutedSessionStateRestore(
+                    e.Session.SessionKey,
+                    e.Session.Flow,
+                    e.Session.VolumeDeviceId,
+                    e.Volume ?? e.Session.Volume,
+                    e.IsMuted ?? e.Session.IsMuted);
+            }
+        }
+
         volumeCommitQueue.EnqueueSessionChange(e, sender as SessionCardControl);
     }
 
-    private void OnSessionVolumeCommitsSucceeded(IReadOnlyList<PendingSessionVolumeCommit> succeeded)
+    private void OnSessionVolumeCommitsCompleted(
+        IReadOnlyList<PendingSessionVolumeCommit> succeeded,
+        IReadOnlyList<PendingSessionVolumeCommit> deferred)
     {
-        foreach (var item in succeeded)
-            UpdateCachedSessionAudioState(item.Change.Session.SessionKey, item.Change.Session.Flow, item.Change.Volume, item.Change.IsMuted);
+        foreach (var item in succeeded.Concat(deferred))
+        {
+            var change = item.Change;
+            UpdateCachedSessionAudioState(
+                change.Session.SessionKey,
+                change.Session.Flow,
+                change.Session.VolumeDeviceId,
+                change.Volume,
+                change.IsMuted);
+
+            if (!string.IsNullOrWhiteSpace(change.Session.VolumeDeviceId))
+            {
+                var restoreKey = CreateSessionFlowDeviceKey(
+                    change.Session.SessionKey,
+                    change.Session.Flow,
+                    change.Session.VolumeDeviceId);
+                pendingRoutedSessionStateRestores.Remove(restoreKey);
+            }
+        }
+
+        foreach (var item in deferred)
+        {
+            var change = item.Change;
+            if (!string.IsNullOrWhiteSpace(change.Session.VolumeDeviceId))
+            {
+                QueueRoutedSessionStateRestore(new PendingRoutedSessionStateRestore(
+                    change.Session.SessionKey,
+                    change.Session.Flow,
+                    change.Session.VolumeDeviceId,
+                    change.Volume ?? change.Session.Volume,
+                    change.IsMuted ?? change.Session.IsMuted));
+            }
+        }
     }
 
     private void OnSessionVolumeCommitsFailed(IReadOnlyList<SessionVolumeCommitFailure> failures)
@@ -892,14 +1086,24 @@ public sealed partial class MainWindow : Window
         windowProcDelegate = null;
     }
 
-    private void UpdateCachedSessionAudioState(string sessionKey, EDataFlow flow, float? volume, bool? isMuted)
+    private void UpdateCachedSessionAudioState(
+        string sessionKey,
+        EDataFlow flow,
+        string? deviceId,
+        float? volume,
+        bool? isMuted)
     {
         if (lastSnapshot is null)
             return;
 
-        var updated = MixerSnapshotService.UpdateSessionAudioState(lastSnapshot, sessionKey, flow, volume, isMuted, out var changed);
+        var updated = MixerSnapshotService.UpdateSessionAudioState(lastSnapshot, sessionKey, flow, deviceId, volume, isMuted, out var changed);
         if (changed)
             CommitSnapshotUpdate(updated);
+    }
+
+    private static string CreateSessionFlowDeviceKey(string sessionKey, EDataFlow flow, string deviceId)
+    {
+        return $"{(int)flow}:{deviceId}:{sessionKey}";
     }
 
     private void UpdateCachedSessionRoute(string sessionKey, EDataFlow flow, string? boundDeviceId, string boundDeviceSummary)
@@ -1055,6 +1259,14 @@ public sealed partial class MainWindow : Window
             card.VolumeChanged -= OnVolumeChanged;
             card.InteractionStateChanged -= OnInteractionStateChanged;
             sessionCards.Remove(key);
+
+            foreach (var restoreKey in pendingRoutedSessionStateRestores
+                         .Where(pair => string.Equals(pair.Value.SessionKey, key, StringComparison.OrdinalIgnoreCase))
+                         .Select(pair => pair.Key)
+                         .ToList())
+            {
+                pendingRoutedSessionStateRestores.Remove(restoreKey);
+            }
         }
     }
 

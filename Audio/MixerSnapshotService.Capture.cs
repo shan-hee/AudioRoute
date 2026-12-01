@@ -23,6 +23,20 @@ internal static partial class MixerSnapshotService
             ? AudioSessionService.GetActiveSessions(EDataFlow.eCapture, captureDeviceMap)
             : GetSessionsForFlow(cachedSnapshot!, EDataFlow.eCapture);
 
+        if (cachedSnapshot is not null)
+        {
+            outputSessions = PreserveKnownDeviceStates(
+                outputSessions,
+                GetSessionsForFlow(cachedSnapshot, EDataFlow.eRender),
+                devices,
+                EDataFlow.eRender);
+            inputSessions = PreserveKnownDeviceStates(
+                inputSessions,
+                GetSessionsForFlow(cachedSnapshot, EDataFlow.eCapture),
+                devices,
+                EDataFlow.eCapture);
+        }
+
         var routingSupport = AudioPolicyManager.GetRoutingSupport();
         var sessions = MergeSessions(
             outputSessions,

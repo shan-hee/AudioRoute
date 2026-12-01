@@ -7,6 +7,7 @@
 - **系统主音量控制** — 托盘图标实时反映主音量与静音状态，面板顶部可直接调节主音量与静音
 - **按应用音频路由** — 为每个应用独立指定播放（输出）与录音（输入）设备，支持未开麦前预先配置输入路由
 - **独立音量与静音** — 按应用单独调节音量百分比与原生 WASAPI 静音状态（保留原滑块位置）
+- **按设备记忆音量** — 应用切换输出/输入设备后，各设备的音量与静音状态互不覆盖，切回时自动恢复
 - **系统托盘常驻** — 左键点击唤出/收起面板，悬停滚轮增减主音量（±2%），中键切换主静音，右键打开菜单（主页 / 开机自启 / 查看日志 / 退出）
 - **实时会话监听** — 基于 CoreAudio 事件实时响应音量、设备与会话变化，面板隐藏时近乎零开销
 
@@ -55,18 +56,20 @@ AudioRoute/
 │   ├── DeviceHelper.cs              # 音频设备枚举（IMMDeviceEnumerator COM）
 │   ├── MasterVolumeService.cs       # 主音量/静音原生 COM 访问
 │   ├── MixerModels.cs               # 会话与事件数据模型
-│   ├── MixerSnapshotService.cs      # 面板快照构建、合并与不可变状态更新
+│   ├── MixerSnapshotService.cs      # 面板快照合并、设备状态记忆与不可变状态更新
+│   ├── MixerSnapshotService.Capture.cs # 系统设备与活跃会话采集入口
 │   └── SessionVolumeCommitQueue.cs  # 主音量与应用音量合并提交队列
 ├── Tray/                            # 系统托盘管理
-│   ├── ShellNotifyIconHost.cs       # Win32 Shell_NotifyIcon 托管与 GUID 冲突回退
+│   ├── ShellNotifyIconHost.cs       # Win32 Shell_NotifyIcon 托管与滚轮原始输入
 │   ├── TrayIconManager.cs           # 托盘交互、右键菜单与重试策略
 │   └── TrayVolumeIconService.cs     # 跟随系统主题/DPI 的动态音量图标
 ├── UI/                              # WinUI 3 界面与窗口控制
 │   ├── MainWindow.xaml(.cs)         # 主面板窗口与事件协调
-│   ├── MainWindow.Types.cs          # 面板停靠枚举
+│   ├── MainWindow.Types.cs          # 面板停靠与延迟状态恢复模型
 │   ├── MasterVolumeControl.xaml(.cs)# 主音量控制栏控件
 │   ├── SessionCardControl.xaml(.cs) # 单个应用会话行控件
 │   ├── PanelController.cs           # 窗口停靠定位、显示/隐藏动画与失焦管理
+│   ├── PanelLayoutCalculator.cs     # 任务栏停靠边与面板坐标纯计算
 │   └── AppIconService.cs            # 应用图标异步提取与缓存
 ├── Infrastructure/                  # 通用基础设施
 │   ├── StaThreadDispatcher.cs       # 带 Win32 消息泵的 STA 线程调度器

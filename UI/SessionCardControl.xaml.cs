@@ -82,13 +82,19 @@ public sealed partial class SessionCardControl : UserControl
         }
     }
 
-    public void ApplyObservedVolume(EDataFlow flow, float volume, bool muted)
+    public void ApplyObservedVolume(EDataFlow flow, string deviceId, float volume, bool muted)
     {
-        if (!TryUpdateSessionVolume(flow, volume, muted))
+        if (!TryUpdateSessionVolume(flow, deviceId, volume, muted))
             return;
 
-        if (flow != volumeFlow)
+        var activeDeviceId = VolumeSession?.VolumeDeviceId;
+        if (flow != volumeFlow ||
+            (!string.IsNullOrWhiteSpace(activeDeviceId) &&
+             !string.IsNullOrWhiteSpace(deviceId) &&
+             !string.Equals(activeDeviceId, deviceId, StringComparison.OrdinalIgnoreCase)))
+        {
             return;
+        }
 
         if (isVolumeInteracting)
         {
@@ -235,10 +241,12 @@ public sealed partial class SessionCardControl : UserControl
         if (isMuted || VolumeSlider.Value <= 0)
         {
             float? restoredVolume = null;
+            var effectiveVolume = (float)(VolumeSlider.Value / 100d);
             if (VolumeSlider.Value <= 0)
             {
                 var restore = Math.Clamp(lastAudibleVolume, 0.05f, 1f);
                 restoredVolume = restore;
+                effectiveVolume = restore;
                 updatingUi = true;
                 VolumeSlider.Value = Math.Clamp((int)Math.Round(restore * 100), 0, 100);
                 updatingUi = false;
@@ -250,9 +258,11 @@ public sealed partial class SessionCardControl : UserControl
             isMuted = false;
             pendingUiMute = false;
             pendingUiMuteUntil = DateTimeOffset.UtcNow + PendingSyncTimeout;
+            var updatedSession = UpdateCurrentDeviceState(volumeSession, effectiveVolume, isMuted: false);
+            ReplaceSession(volumeFlow, updatedSession);
             UpdateMuteVisuals();
             UpdateVolumeText();
-            VolumeChanged?.Invoke(this, new MixerVolumeChangedEventArgs(volumeSession, restoredVolume, isMuted: false));
+            VolumeChanged?.Invoke(this, new MixerVolumeChangedEventArgs(updatedSession, restoredVolume, isMuted: false));
         }
         else
         {
@@ -263,9 +273,11 @@ public sealed partial class SessionCardControl : UserControl
             isMuted = true;
             pendingUiMute = true;
             pendingUiMuteUntil = DateTimeOffset.UtcNow + PendingSyncTimeout;
+            var updatedSession = UpdateCurrentDeviceState(volumeSession, currentVolume, isMuted: true);
+            ReplaceSession(volumeFlow, updatedSession);
             UpdateMuteVisuals();
             UpdateVolumeText();
-            VolumeChanged?.Invoke(this, new MixerVolumeChangedEventArgs(volumeSession, volume: null, isMuted: true));
+            VolumeChanged?.Invoke(this, new MixerVolumeChangedEventArgs(updatedSession, volume: null, isMuted: true));
         }
     }
 
@@ -363,8 +375,9 @@ public sealed partial class SessionCardControl : UserControl
             if (selected)
                 return;
 
-            ApplyOptimisticRouteSelection(session, flow, deviceId, summaryTitle);
-            DeviceChanged?.Invoke(this, new MixerDeviceChangedEventArgs(session, deviceId, summaryTitle));
+            var latestSession = appSession.GetRouteSession(flow) ?? session;
+            ApplyOptimisticRouteSelection(latestSession, flow, deviceId, summaryTitle);
+            DeviceChanged?.Invoke(this, new MixerDeviceChangedEventArgs(latestSession, deviceId, summaryTitle));
         };
 
         return item;
@@ -372,7 +385,16 @@ public sealed partial class SessionCardControl : UserControl
 
     private void ApplyOptimisticRouteSelection(MixerSessionInfo session, EDataFlow flow, string? deviceId, string title)
     {
+        var selectedDeviceId = deviceId ?? devices.FirstOrDefault(device =>
+            device.Flow == flow && device.IsDefault)?.Id;
+        var isActiveFlowSession = appSession.GetSession(flow) is not null;
         var updatedSession = session with { BoundDeviceId = deviceId, BoundDeviceSummary = title };
+        if (isActiveFlowSession)
+            updatedSession = updatedSession.SelectVolumeDevice(selectedDeviceId);
+
+        if (isActiveFlowSession && flow == volumeFlow)
+            ClearPendingOverrides();
+
         ReplaceRouteSession(flow, updatedSession);
         ApplySession();
     }
@@ -527,8 +549,10 @@ public sealed partial class SessionCardControl : UserControl
 
         pendingUiVolume = volume;
         pendingUiVolumeUntil = DateTimeOffset.UtcNow + PendingSyncTimeout;
+        var updatedSession = UpdateCurrentDeviceState(volumeSession, volume, isMuted);
+        ReplaceSession(volumeFlow, updatedSession);
         UpdateMuteVisuals();
-        VolumeChanged?.Invoke(this, new MixerVolumeChangedEventArgs(volumeSession, volume, muteUpdate));
+        VolumeChanged?.Invoke(this, new MixerVolumeChangedEventArgs(updatedSession, volume, muteUpdate));
     }
 
     private float ResolveDisplayedVolume(float snapshotVolume)
@@ -585,14 +609,27 @@ public sealed partial class SessionCardControl : UserControl
         ClearPendingMuteOverride();
     }
 
-    private bool TryUpdateSessionVolume(EDataFlow flow, float volume, bool muted)
+    private bool TryUpdateSessionVolume(EDataFlow flow, string deviceId, float volume, bool muted)
     {
         var session = appSession.GetSession(flow);
         if (session is null)
             return false;
 
-        ReplaceSession(flow, session with { Volume = volume, IsMuted = muted });
+        var deviceName = devices.FirstOrDefault(device =>
+            string.Equals(device.Id, deviceId, StringComparison.OrdinalIgnoreCase))?.Name ?? deviceId;
+        ReplaceSession(flow, session.WithDeviceVolume(deviceId, deviceName, volume, muted));
         return true;
+    }
+
+    private MixerSessionInfo UpdateCurrentDeviceState(MixerSessionInfo session, float volume, bool isMuted)
+    {
+        if (string.IsNullOrWhiteSpace(session.VolumeDeviceId))
+            return session with { Volume = volume, IsMuted = isMuted };
+
+        var deviceName = devices.FirstOrDefault(device =>
+            string.Equals(device.Id, session.VolumeDeviceId, StringComparison.OrdinalIgnoreCase))?.Name
+            ?? session.VolumeDeviceId;
+        return session.WithDeviceVolume(session.VolumeDeviceId, deviceName, volume, isMuted);
     }
 
     private void ReplaceSession(EDataFlow flow, MixerSessionInfo updatedSession)

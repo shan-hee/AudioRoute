@@ -9,6 +9,7 @@ internal sealed record PendingSessionVolumeCommit(MixerVolumeChangedEventArgs Ch
 internal sealed record SessionVolumeCommitFailure(PendingSessionVolumeCommit Commit, Exception Exception);
 internal sealed record SessionVolumeCommitBatchResult(
     IReadOnlyList<PendingSessionVolumeCommit> Succeeded,
+    IReadOnlyList<PendingSessionVolumeCommit> Deferred,
     IReadOnlyList<SessionVolumeCommitFailure> Failures);
 
 internal sealed class SessionVolumeCommitQueue
@@ -16,7 +17,7 @@ internal sealed class SessionVolumeCommitQueue
     private readonly AudioChangeMonitor audioChangeMonitor;
     private readonly StaThreadDispatcher commitDispatcher;
     private readonly Func<bool> isExitRequested;
-    private readonly Action<IReadOnlyList<PendingSessionVolumeCommit>> onSessionCommitsSucceeded;
+    private readonly Action<IReadOnlyList<PendingSessionVolumeCommit>, IReadOnlyList<PendingSessionVolumeCommit>> onSessionCommitsCompleted;
     private readonly Action<IReadOnlyList<SessionVolumeCommitFailure>> onSessionCommitsFailed;
 
     private readonly object sessionSync = new();
@@ -32,20 +33,20 @@ internal sealed class SessionVolumeCommitQueue
         AudioChangeMonitor audioChangeMonitor,
         StaThreadDispatcher commitDispatcher,
         Func<bool> isExitRequested,
-        Action<IReadOnlyList<PendingSessionVolumeCommit>> onSessionCommitsSucceeded,
+        Action<IReadOnlyList<PendingSessionVolumeCommit>, IReadOnlyList<PendingSessionVolumeCommit>> onSessionCommitsCompleted,
         Action<IReadOnlyList<SessionVolumeCommitFailure>> onSessionCommitsFailed)
     {
         this.audioChangeMonitor = audioChangeMonitor;
         this.commitDispatcher = commitDispatcher;
         this.isExitRequested = isExitRequested;
-        this.onSessionCommitsSucceeded = onSessionCommitsSucceeded;
+        this.onSessionCommitsCompleted = onSessionCommitsCompleted;
         this.onSessionCommitsFailed = onSessionCommitsFailed;
     }
 
     public void EnqueueSessionChange(MixerVolumeChangedEventArgs change, SessionCardControl? sourceCard)
     {
         var shouldStartFlush = false;
-        var key = CreateSessionFlowKey(change.Session.SessionKey, change.Session.Flow);
+        var key = CreateSessionFlowDeviceKey(change.Session.SessionKey, change.Session.Flow, change.Session.VolumeDeviceId);
 
         lock (sessionSync)
         {
@@ -121,11 +122,12 @@ internal sealed class SessionVolumeCommitQueue
             {
                 result = new SessionVolumeCommitBatchResult(
                     Array.Empty<PendingSessionVolumeCommit>(),
+                    Array.Empty<PendingSessionVolumeCommit>(),
                     batch.Select(commit => new SessionVolumeCommitFailure(commit, ex)).ToArray());
             }
 
-            if (result.Succeeded.Count > 0)
-                onSessionCommitsSucceeded(result.Succeeded);
+            if (result.Succeeded.Count > 0 || result.Deferred.Count > 0)
+                onSessionCommitsCompleted(result.Succeeded, result.Deferred);
 
             if (result.Failures.Count > 0)
                 onSessionCommitsFailed(result.Failures);
@@ -138,6 +140,7 @@ internal sealed class SessionVolumeCommitQueue
     private SessionVolumeCommitBatchResult ExecuteSessionBatch(List<PendingSessionVolumeCommit> pendingCommits)
     {
         var succeeded = new List<PendingSessionVolumeCommit>(pendingCommits.Count);
+        var deferred = new List<PendingSessionVolumeCommit>();
         var failures = new List<SessionVolumeCommitFailure>();
 
         foreach (var pendingCommit in pendingCommits)
@@ -151,6 +154,7 @@ internal sealed class SessionVolumeCommitQueue
                     updated = audioChangeMonitor.TrySetSessionAudioState(
                         change.Session.SessionKey,
                         change.Session.Flow,
+                        change.Session.VolumeDeviceId,
                         change.Volume,
                         change.IsMuted);
                 }
@@ -161,14 +165,18 @@ internal sealed class SessionVolumeCommitQueue
 
                 if (!updated)
                 {
-                    AudioSessionService.SetSessionAudioState(
+                    updated = AudioSessionService.SetSessionAudioState(
                         change.Session.SessionKey,
                         change.Session.Flow,
+                        change.Session.VolumeDeviceId,
                         change.Volume,
                         change.IsMuted);
                 }
 
-                succeeded.Add(pendingCommit);
+                if (updated || string.IsNullOrWhiteSpace(change.Session.VolumeDeviceId))
+                    succeeded.Add(pendingCommit);
+                else
+                    deferred.Add(pendingCommit);
             }
             catch (Exception ex)
             {
@@ -176,7 +184,7 @@ internal sealed class SessionVolumeCommitQueue
             }
         }
 
-        return new SessionVolumeCommitBatchResult(succeeded, failures);
+        return new SessionVolumeCommitBatchResult(succeeded, deferred, failures);
     }
 
     private async Task FlushMasterCommitsAsync()
@@ -217,8 +225,8 @@ internal sealed class SessionVolumeCommitQueue
             isMasterFlushRunning = false;
     }
 
-    private static string CreateSessionFlowKey(string sessionKey, EDataFlow flow)
+    private static string CreateSessionFlowDeviceKey(string sessionKey, EDataFlow flow, string? deviceId)
     {
-        return $"{(int)flow}:{sessionKey}";
+        return $"{(int)flow}:{deviceId ?? string.Empty}:{sessionKey}";
     }
 }

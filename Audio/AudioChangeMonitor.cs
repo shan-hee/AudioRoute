@@ -15,10 +15,11 @@ namespace AudioRoute;
 
 internal sealed class ObservedSessionVolumeChangedEventArgs : EventArgs
 {
-    public ObservedSessionVolumeChangedEventArgs(string sessionKey, EDataFlow flow, float volume, bool isMuted)
+    public ObservedSessionVolumeChangedEventArgs(string sessionKey, EDataFlow flow, string deviceId, float volume, bool isMuted)
     {
         SessionKey = sessionKey;
         Flow = flow;
+        DeviceId = deviceId;
         Volume = volume;
         IsMuted = isMuted;
     }
@@ -26,6 +27,8 @@ internal sealed class ObservedSessionVolumeChangedEventArgs : EventArgs
     public string SessionKey { get; }
 
     public EDataFlow Flow { get; }
+
+    public string DeviceId { get; }
 
     public float Volume { get; }
 
@@ -151,7 +154,12 @@ internal sealed class AudioChangeMonitor : IMMNotificationClient, IDisposable
         return monitorDispatcher.InvokeAsync(ToggleMasterMuteCore);
     }
 
-    public bool TrySetSessionAudioState(string sessionKey, EDataFlow flow, float? volume, bool? isMuted)
+    public bool TrySetSessionAudioState(
+        string sessionKey,
+        EDataFlow flow,
+        string? deviceId,
+        float? volume,
+        bool? isMuted)
     {
         if (disposed || (volume is null && isMuted is null))
             return false;
@@ -161,7 +169,7 @@ internal sealed class AudioChangeMonitor : IMMNotificationClient, IDisposable
             if (disposed)
                 return false;
 
-            return TrySetSessionAudioStateCore(sessionKey, flow, volume, isMuted);
+            return TrySetSessionAudioStateCore(sessionKey, flow, deviceId, volume, isMuted);
         });
     }
 
@@ -288,7 +296,12 @@ internal sealed class AudioChangeMonitor : IMMNotificationClient, IDisposable
         return MasterVolumeService.TryToggleMasterMute();
     }
 
-    private bool TrySetSessionAudioStateCore(string sessionKey, EDataFlow flow, float? volume, bool? isMuted)
+    private bool TrySetSessionAudioStateCore(
+        string sessionKey,
+        EDataFlow flow,
+        string? deviceId,
+        float? volume,
+        bool? isMuted)
     {
         List<SessionRegistration>? matchingRegistrations = null;
         float? clampedVolume = volume.HasValue ? Math.Clamp(volume.Value, 0f, 1f) : null;
@@ -296,7 +309,9 @@ internal sealed class AudioChangeMonitor : IMMNotificationClient, IDisposable
         foreach (var registration in sessionRegistrations.Values)
         {
             if (registration.Flow != flow ||
-                !string.Equals(registration.SessionKey, sessionKey, StringComparison.OrdinalIgnoreCase))
+                !string.Equals(registration.SessionKey, sessionKey, StringComparison.OrdinalIgnoreCase) ||
+                (!string.IsNullOrWhiteSpace(deviceId) &&
+                 !string.Equals(registration.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase)))
             {
                 continue;
             }
@@ -582,10 +597,11 @@ internal sealed class AudioChangeMonitor : IMMNotificationClient, IDisposable
                 try
                 {
                     device = devices[index];
+                    var deviceId = device.ID;
                     sessionManager = device.AudioSessionManager;
 
                     AudioSessionManager.SessionCreatedDelegate sessionCreatedHandler =
-                        (_, newSessionControl) => QueueSessionCreated(appFlow, newSessionControl);
+                        (_, newSessionControl) => QueueSessionCreated(appFlow, deviceId, newSessionControl);
                     var deviceRegistration = new DeviceRegistration(device, sessionManager, sessionCreatedHandler);
                     sessionManager.OnSessionCreated += deviceRegistration.SessionCreatedHandler;
                     sessionManager.RefreshSessions();
@@ -611,7 +627,7 @@ internal sealed class AudioChangeMonitor : IMMNotificationClient, IDisposable
                         try
                         {
                             session = sessions[sessionIndex];
-                            if (TryTrackSessionCore(session, appFlow))
+                            if (TryTrackSessionCore(session, appFlow, deviceId))
                                 session = null;
                         }
                         finally
@@ -637,7 +653,7 @@ internal sealed class AudioChangeMonitor : IMMNotificationClient, IDisposable
         }
     }
 
-    private bool TryTrackSessionCore(AudioSessionControl session, EDataFlow flow)
+    private bool TryTrackSessionCore(AudioSessionControl session, EDataFlow flow, string deviceId)
     {
         if (disposed)
             return false;
@@ -652,10 +668,10 @@ internal sealed class AudioChangeMonitor : IMMNotificationClient, IDisposable
             onSessionStateChanged: state => HandleSessionStateChanged(sessionId, flow, state),
             onSessionDisconnected: () => QueueSessionRemoval(sessionId, flow),
             onDisplayNameChanged: displayName => HandleSessionDisplayNameChanged(sessionKey, flow, displayName),
-            onVolumeChanged: (volume, isMuted) => HandleSessionVolumeChanged(sessionKey, flow, volume, isMuted));
+            onVolumeChanged: (volume, isMuted) => HandleSessionVolumeChanged(sessionKey, flow, deviceId, volume, isMuted));
 
         session.RegisterEventClient(handler);
-        var registration = new SessionRegistration(sessionId, sessionKey, flow, session, handler);
+        var registration = new SessionRegistration(sessionId, sessionKey, flow, deviceId, session, handler);
         if (!disposed && !sessionRegistrations.ContainsKey(sessionId))
         {
             sessionRegistrations.Add(sessionId, registration);
@@ -666,14 +682,14 @@ internal sealed class AudioChangeMonitor : IMMNotificationClient, IDisposable
         return false;
     }
 
-    private void QueueSessionCreated(EDataFlow flow, IAudioSessionControl newSessionControl)
+    private void QueueSessionCreated(EDataFlow flow, string deviceId, IAudioSessionControl newSessionControl)
     {
         if (disposed)
             return;
 
         try
         {
-            var work = monitorDispatcher.InvokeAsync(() => TrackSessionCreatedCore(flow, newSessionControl));
+            var work = monitorDispatcher.InvokeAsync(() => TrackSessionCreatedCore(flow, deviceId, newSessionControl));
             _ = work.ContinueWith(
                 completedWork =>
                 {
@@ -690,7 +706,7 @@ internal sealed class AudioChangeMonitor : IMMNotificationClient, IDisposable
         }
     }
 
-    private void TrackSessionCreatedCore(EDataFlow flow, IAudioSessionControl newSessionControl)
+    private void TrackSessionCreatedCore(EDataFlow flow, string deviceId, IAudioSessionControl newSessionControl)
     {
         AudioSessionControl? session = null;
         var shouldRaise = false;
@@ -699,7 +715,7 @@ internal sealed class AudioChangeMonitor : IMMNotificationClient, IDisposable
         {
             session = new AudioSessionControl(newSessionControl);
 
-            if (TryTrackSessionCore(session, flow))
+            if (TryTrackSessionCore(session, flow, deviceId))
             {
                 session = null;
                 shouldRaise = true;
@@ -725,12 +741,12 @@ internal sealed class AudioChangeMonitor : IMMNotificationClient, IDisposable
             QueueSessionRemoval(sessionId, flow);
     }
 
-    private void HandleSessionVolumeChanged(string sessionKey, EDataFlow flow, float volume, bool isMuted)
+    private void HandleSessionVolumeChanged(string sessionKey, EDataFlow flow, string deviceId, float volume, bool isMuted)
     {
         if (disposed)
             return;
 
-        SessionVolumeChanged?.Invoke(this, new ObservedSessionVolumeChangedEventArgs(sessionKey, flow, volume, isMuted));
+        SessionVolumeChanged?.Invoke(this, new ObservedSessionVolumeChangedEventArgs(sessionKey, flow, deviceId, volume, isMuted));
     }
 
     private void HandleSessionDisplayNameChanged(string sessionKey, EDataFlow flow, string? displayName)
@@ -936,11 +952,18 @@ internal sealed class AudioChangeMonitor : IMMNotificationClient, IDisposable
 
     private sealed class SessionRegistration : IDisposable
     {
-        public SessionRegistration(string sessionId, string sessionKey, EDataFlow flow, AudioSessionControl session, SessionEventsHandler handler)
+        public SessionRegistration(
+            string sessionId,
+            string sessionKey,
+            EDataFlow flow,
+            string deviceId,
+            AudioSessionControl session,
+            SessionEventsHandler handler)
         {
             SessionId = sessionId;
             SessionKey = sessionKey;
             Flow = flow;
+            DeviceId = deviceId;
             Session = session;
             Handler = handler;
         }
@@ -950,6 +973,8 @@ internal sealed class AudioChangeMonitor : IMMNotificationClient, IDisposable
         public string SessionKey { get; }
 
         public EDataFlow Flow { get; }
+
+        public string DeviceId { get; }
 
         public AudioSessionControl Session { get; }
 

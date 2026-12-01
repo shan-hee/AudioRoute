@@ -120,7 +120,11 @@ public sealed class MixerSnapshotServiceTests
     public void UpdateSessionAudioState_UpdatesVolumeAndMuteIndependently()
     {
         var devices = new[] { DefaultSpeaker };
-        var output = CreateSession("pid:100", 100, "App", EDataFlow.eRender, volume: 0.75f, isMuted: false);
+        var output = CreateSession("pid:100", 100, "App", EDataFlow.eRender, volume: 0.75f, isMuted: false) with
+        {
+            VolumeDeviceId = DefaultSpeaker.Id,
+            DeviceStates = new[] { new MixerDeviceSessionState(DefaultSpeaker.Id, DefaultSpeaker.Name, 0.75f, false) }
+        };
         var appSession = new MixerAppSessionInfo
         {
             SessionKey = "pid:100",
@@ -129,10 +133,91 @@ public sealed class MixerSnapshotServiceTests
         };
         var snapshot = new PanelSnapshot(devices, new[] { appSession });
 
-        var mutedSnapshot = MixerSnapshotService.UpdateSessionAudioState(snapshot, "pid:100", EDataFlow.eRender, volume: null, isMuted: true, out var changed);
+        var mutedSnapshot = MixerSnapshotService.UpdateSessionAudioState(
+            snapshot,
+            "pid:100",
+            EDataFlow.eRender,
+            DefaultSpeaker.Id,
+            volume: null,
+            isMuted: true,
+            out var changed);
 
         Assert.True(changed);
         Assert.True(mutedSnapshot.Sessions[0].OutputSession!.IsMuted);
         Assert.Equal(0.75f, mutedSnapshot.Sessions[0].OutputSession!.Volume, precision: 3);
+        var remembered = Assert.Single(mutedSnapshot.Sessions[0].OutputSession!.DeviceStates);
+        Assert.True(remembered.IsMuted);
+        Assert.Equal(0.75f, remembered.Volume, precision: 3);
+    }
+
+    [Fact]
+    public void PreserveKnownDeviceStates_RetainsPreviousDeviceVolumeAcrossRouteSwitchAndBack()
+    {
+        var headphones = new AudioDevice
+        {
+            Id = "render-2",
+            Name = "Headphones",
+            Flow = EDataFlow.eRender,
+            IsDefault = false
+        };
+        var devices = new[] { DefaultSpeaker, headphones };
+
+        var previousSession = CreateSession("pid:100", 100, "App", EDataFlow.eRender, volume: 0.30f, isMuted: false) with
+        {
+            BoundDeviceId = DefaultSpeaker.Id,
+            BoundDeviceSummary = DefaultSpeaker.Name,
+            VolumeDeviceId = DefaultSpeaker.Id,
+            DeviceStates = new[]
+            {
+                new MixerDeviceSessionState(DefaultSpeaker.Id, DefaultSpeaker.Name, 0.30f, false)
+            }
+        };
+
+        var routedToHeadphonesLive = CreateSession("pid:100", 100, "App", EDataFlow.eRender, volume: 0.85f, isMuted: true) with
+        {
+            BoundDeviceId = headphones.Id,
+            BoundDeviceSummary = headphones.Name,
+            VolumeDeviceId = headphones.Id,
+            DeviceStates = new[]
+            {
+                new MixerDeviceSessionState(headphones.Id, headphones.Name, 0.85f, true)
+            }
+        };
+
+        var preserved = MixerSnapshotService.PreserveKnownDeviceStates(
+            new[] { routedToHeadphonesLive },
+            new[] { previousSession },
+            devices,
+            EDataFlow.eRender);
+
+        var sessionOnHeadphones = Assert.Single(preserved);
+        Assert.Equal(headphones.Id, sessionOnHeadphones.VolumeDeviceId);
+        Assert.Equal(0.85f, sessionOnHeadphones.Volume, precision: 3);
+        Assert.True(sessionOnHeadphones.IsMuted);
+        Assert.Equal(2, sessionOnHeadphones.DeviceStates.Count);
+
+        var snapshot = new PanelSnapshot(devices, new[]
+        {
+            new MixerAppSessionInfo
+            {
+                SessionKey = "pid:100",
+                PrimarySession = sessionOnHeadphones,
+                OutputSession = sessionOnHeadphones
+            }
+        });
+
+        var switchedBack = MixerSnapshotService.UpdateSessionRoute(
+            snapshot,
+            "pid:100",
+            EDataFlow.eRender,
+            DefaultSpeaker.Id,
+            DefaultSpeaker.Name,
+            out var changed);
+
+        Assert.True(changed);
+        var restoredSession = switchedBack.Sessions[0].OutputSession!;
+        Assert.Equal(DefaultSpeaker.Id, restoredSession.VolumeDeviceId);
+        Assert.Equal(0.30f, restoredSession.Volume, precision: 3);
+        Assert.False(restoredSession.IsMuted);
     }
 }
