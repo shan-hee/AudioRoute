@@ -1,0 +1,31 @@
+{
+  "configurations": [
+    {
+      "name": "Dev: 启动 AudioRoute",
+      "command": "dotnet run --project AudioRoute.csproj"
+    },
+    {
+      "name": "Build: Debug",
+      "command": "dotnet build AudioRoute.csproj"
+    },
+    {
+      "name": "Build: Release (win-x64)",
+      "command": "dotnet build AudioRoute.csproj -c Release -r win-x64"
+    },
+    {
+      "name": "Test: 单元测试",
+      "command": "dotnet test AudioRoute.Tests/AudioRoute.Tests.csproj"
+    },
+    {
+      "name": "Release: 更新发布包",
+      "command": "powershell.exe",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "scripts/Update-ReleasePayload.ps1"
+      ]
+    }
+  ]
+}
